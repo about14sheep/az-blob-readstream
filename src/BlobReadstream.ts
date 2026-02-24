@@ -14,6 +14,9 @@ export class BlobReadstream extends Readable {
   private curr: number = 0;
   private contentLength: number;
   private range: number;
+  private inFlight = false;
+  private needsRead = false;
+  private ended = false;
 
   constructor(
     blobReadstreamParameters: BlobReadstreamParameters,
@@ -43,6 +46,12 @@ export class BlobReadstream extends Readable {
     }
 
     return this.range;
+  }
+
+  private endStream() {
+    if (this.ended) return;
+    this.ended = true;
+    this.push(null);
   }
 
   /**
@@ -90,25 +99,43 @@ export class BlobReadstream extends Readable {
     }
   }
 
-  async _read(): Promise<void> {
-    if (this.curr >= this.contentLength) {
-      this.push(null);
-    } else {
-      try {
-        const requestRange = this.getRequestRange();
-        const buff = Buffer.alloc(requestRange);
-        await this.blobClient.downloadToBuffer(
-          buff,
-          this.curr,
-          requestRange,
-          this.blobDownloadToBufferOptions
-        );
-
-        this.curr += buff.byteLength;
-        this.push(buff);
-      } catch (error: unknown) {
-        this.destroy(error as Error);
-      }
+  _read(): void {
+    if (this.destroyed || this.ended) return;
+    if (this.inFlight) {
+      this.needsRead = true;
+      return;
     }
+
+    if (this.curr >= this.contentLength) {
+      this.endStream();
+      return;
+    }
+
+    this.inFlight = true;
+    this.needsRead = false;
+
+    const requestRange = this.getRequestRange();
+    const start = this.curr;
+
+    const buff = Buffer.alloc(requestRange);
+    
+    this.blobClient.downloadToBuffer(
+      buff,
+      start,
+      requestRange,
+      this.blobDownloadToBufferOptions
+    ).then(() => {
+      if (this.destroyed || this.ended) return;
+      this.curr = start + buff.byteLength;
+      this.push(buff);
+      if (this.curr >= this.contentLength) this.endStream();
+    }).catch((error: unknown) => {
+      this.destroy(error as Error);
+    }).finally(() => {
+      this.inFlight = false;
+      if (this.needsRead) {
+        this._read();
+      }
+    });
   }
 }
